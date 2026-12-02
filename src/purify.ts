@@ -27,6 +27,7 @@ import {
   setHas,
   isRegex,
   typeErrorCreate,
+  lookupAccessor,
   lookupGetter,
   create,
   objectHasOwnProperty,
@@ -78,10 +79,11 @@ const NODE_TYPE = {
          `<style>...</style><img onerror=x>` built as a node, which the literal
          serializer emits verbatim for the HTML parser to re-open.
    Shape (a) is handled by the firstElementChild branch in _isUnsafeNode; shape
-   (b) by the LITERAL_TEXT_CLOSE probe. Both read textContent (the raw-serialized
-   form for these elements) rather than innerHTML, because an XML/XHTML working
-   document serializes innerHTML with `<` escaped, which silently blinds the
-   innerHTML-based probes (rule 1's second probe and FALLBACK_TAG_CLOSE) there.
+   (b), and any other markup in the text, by the ELEMENT_MARKUP_PROBE branch next
+   to it. Both read textContent (the raw-serialized form for these elements)
+   rather than innerHTML, because an XML/XHTML working document serializes
+   innerHTML with `<` escaped, which silently blinds the innerHTML-based probes
+   (rule 1's second probe and FALLBACK_TAG_CLOSE) there.
    `script` is never allow-listed, but is kept here so the guard matches the
    serializer's own literal-text list exactly. */
 const LITERAL_TEXT_ELEMENT_NAMES = [
@@ -95,20 +97,6 @@ const LITERAL_TEXT_ELEMENT_NAMES = [
   'noscript',
 ];
 const LITERAL_TEXT_ELEMENTS = freeze(addToSet({}, LITERAL_TEXT_ELEMENT_NAMES));
-
-/* Per-element end-tag matcher. On an HTML reparse the ONLY token that
-   terminates a literal-text element's raw content is its own end tag; a foreign
-   literal-text close (e.g. `</xmp>` sitting inside `<style>`) does not break
-   out, so matching is per-element, not a shared alternation. The lookahead
-   requires an HTML tag-name terminator (whitespace, `/` or `>`) so a longer
-   name such as `</styles` is not mistaken for `</style`. */
-const LITERAL_TEXT_CLOSE = (function (): Record<string, RegExp> {
-  const map: Record<string, RegExp> = {};
-  arrayForEach(LITERAL_TEXT_ELEMENT_NAMES, (name) => {
-    map[name] = seal(new RegExp('</' + name + '(?=[\\t\\n\\f\\r />])', 'i'));
-  });
-  return freeze(map);
-})();
 
 const getGlobal = function (): WindowLike {
   return typeof window === 'undefined' ? null : window;
@@ -304,6 +292,17 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
 
   const _readNodeName = function (node: Node): string {
     return getNodeName ? getNodeName(node) : (node as any).nodeName;
+  };
+
+  /* Element namespace through the cached Element.prototype getter, so a live
+     node's own-property override (Object.defineProperty) cannot steer
+     namespace decisions; direct read where the getter does not exist. Only
+     call this on Elements - the getter throws on other node types. */
+  const getNamespaceURI = lookupAccessor(ElementPrototype, 'namespaceURI');
+  const _readNamespaceURI = function (element: Element): string | null {
+    return getNamespaceURI
+      ? getNamespaceURI(element)
+      : (element as any).namespaceURI;
   };
 
   // As per issue #47, the web-components registry is inherited by a
@@ -2028,14 +2027,31 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
        is why both probes here read textContent instead. Previously only
        `style`-with-element-child was covered; every element in
        LITERAL_TEXT_ELEMENTS shares this literal serialization and is
-       equally affected. */
+       equally affected.
+
+       The text probe is rule 1's ELEMENT_MARKUP_PROBE, not just the element's
+       own end tag. For these elements textContent is exactly what an HTML
+       serializer emits, so in an HTML working document this is the same
+       decision rule 1 already makes there (markup-like text is removed). Only
+       matching the own end tag let an XML/XHTML-sourced literal-text element
+       keep markup such as `</style><img onerror>` that the same input loses in
+       HTML mode, and that breaks out once the output is placed in another
+       raw-text context.
+
+       Namespace through the cached getter (see _readNamespaceURI), and only
+       for Elements: a processing instruction's nodeName is its target, which
+       can collide with a name in LITERAL_TEXT_ELEMENTS. */
     if (
       SAFE_FOR_XML &&
-      currentNode.namespaceURI === HTML_NAMESPACE &&
       LITERAL_TEXT_ELEMENTS[tagName] &&
+      _readNodeType(currentNode) === NODE_TYPE.element &&
+      _readNamespaceURI(currentNode) === HTML_NAMESPACE &&
       (_isNode(currentNode.firstElementChild) ||
         (typeof currentNode.textContent === 'string' &&
-          regExpTest(LITERAL_TEXT_CLOSE[tagName], currentNode.textContent)))
+          regExpTest(
+            EXPRESSIONS.ELEMENT_MARKUP_PROBE,
+            currentNode.textContent
+          )))
     ) {
       return true;
     }
@@ -3258,7 +3274,7 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
 
          The same pass also detects the one shape the attribute strip cannot
          make safe: the in-place ROOT was itself force-removed during the walk
-         (a rawtext root killed by the LITERAL_TEXT_CLOSE probe, a clobbered
+         (a rawtext root killed by the literal-text markup probe, a clobbered
          root, an mXSS-canary root, …). Such a root is detached and, for a
          rawtext element, still carries a literal `</tag>`-bearing text payload
          that `_neutralizeSubtree`'s attribute-only strip does not touch, so

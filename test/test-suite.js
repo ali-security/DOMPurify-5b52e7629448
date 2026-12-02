@@ -1563,6 +1563,49 @@
 
     QUnit.module('Config — IN_PLACE');
 
+    // In an XML/XHTML document innerHTML escapes "<", which blinds rule 1's
+    // innerHTML probe. A literal-text element sourced from such a document
+    // used to keep markup in its text (e.g. "</style><img onerror>") that the
+    // same input loses in HTML mode, and which breaks out once the output is
+    // placed in another raw-text context. Literal-text elements are now probed
+    // on textContent (their raw serialization) for any markup.
+    QUnit.test(
+      'IN_PLACE: literal-text element from an XHTML document loses markup text like in HTML mode',
+      (assert) => {
+        const parse = (body) =>
+          new window.DOMParser().parseFromString(
+            '<div xmlns="http://www.w3.org/1999/xhtml">' + body + '</div>',
+            'application/xhtml+xml'
+          ).documentElement;
+
+        const noembedRoot = parse(
+          '<noembed>&lt;/style&gt;&lt;img src="x" onerror="alert(1)"/&gt;</noembed>'
+        );
+        DOMPurify.sanitize(noembedRoot, {
+          IN_PLACE: true,
+          ADD_TAGS: ['noembed'],
+        });
+        assert.notOk(
+          noembedRoot.querySelector('noembed'),
+          'noembed with markup text removed (ADD_TAGS)'
+        );
+
+        const styleRoot = parse(
+          '<style>/*&lt;/xmp&gt;&lt;img src="x" onerror="alert(1)"/&gt;*/</style><p>kept</p>'
+        );
+        DOMPurify.sanitize(styleRoot, { IN_PLACE: true });
+        assert.notOk(
+          styleRoot.querySelector('style'),
+          'style with markup text removed (default config)'
+        );
+        assert.ok(styleRoot.querySelector('p'), 'unrelated content kept');
+
+        const cssRoot = parse('<style>a{color:red}</style>');
+        DOMPurify.sanitize(cssRoot, { IN_PLACE: true });
+        assert.ok(cssRoot.querySelector('style'), 'ordinary CSS kept');
+      }
+    );
+
     QUnit.test('returns the input node, mutated', (assert) => {
       const dirty = document.createElement('a');
       dirty.setAttribute('href', 'javascript:alert(1)');
@@ -1593,7 +1636,7 @@
       'throws instead of returning a force-removed rawtext root (mXSS reparse)',
       (assert) => {
         // A <style> passed as the IN_PLACE root whose text content already
-        // carries its own end tag is force-removed by the LITERAL_TEXT_CLOSE
+        // carries its own end tag is force-removed by the literal-text markup
         // probe: its literal serialization ("</style><img ...>") re-opens
         // markup on an HTML reparse. _neutralizeSubtree cancels the attribute
         // axis (the onclick below) but cannot defang rawtext text, so the
